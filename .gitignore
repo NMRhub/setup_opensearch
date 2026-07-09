@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# setup_opensearch secrets -- never commit private keys or generated passwords.
+# (opendashboard.pem is a public cert chain and may be committed if desired.)
+*.key
+opendashboard.key
+opensearch-pki/
+credentials.txt
