@@ -1,0 +1,54 @@
+---
+operating system: ubuntu24
+servers:
+  - opensearch1.nmrhub.org
+  - opensearch2.nmrhub.org
+  - opensearch3.nmrhub.org
+dashboards:
+  - opendashboard1.nmrhub.org
+  - opendashboard2.nmrhub.org
+ssh:
+  account: nmradmin
+  key: /home/gweatherby/.ssh/nmradmin_ed25519
+ipa:
+  # FreeIPA servers: used as the LDAPS endpoints (port 636) for the OpenSearch
+  # LDAP auth domain, and to download the IPA CA certificate
+  # (https://<server>/ipa/config/ca.crt) that the cluster trusts for LDAPS.
+  servers:
+    - freeipa1.nmrhub.org
+    - freeipa2.nmrhub.org
+    - freeipa3.nmrhub.org
+tls:
+  # Where nginx reads the cert/key on each dashboard host. {host} is
+  # substituted; with keepalived it resolves to dashboards_ha.service_name
+  # (e.g. opendashboard.nmrhub.org), so one VIP-named cert serves both nodes.
+  dashboard_cert: /etc/nginx/ssl/{host}.pem
+  dashboard_key: /etc/nginx/ssl/{host}.key
+  # Public dashboards cert via Let's Encrypt (HTTP-01). Requires port 80 open
+  # to the dashboard nodes (and, under keepalived, to the VIP). The cert is
+  # issued for dashboards_ha.service_name on whichever node holds the VIP and
+  # copied to every node; certbot's timer renews it, a deploy hook re-syncs
+  # nginx. Mutually exclusive with dashboard_cert_src below.
+  letsencrypt:
+    email: gweatherby@uchc.edu
+    # staging: true   # use the LE staging CA while testing (untrusted certs)
+  # Alternative to letsencrypt: local cert/key to upload to the paths above
+  # (an externally issued DNS-challenge cert). The cert SANs must cover
+  # service_name + each node name. Comment out `letsencrypt` above to use these.
+  # dashboard_cert_src: ./opendashboard.pem
+  # dashboard_key_src: ./opendashboard.key
+dashboards_ha:
+  method: keepalived            # keepalived | none
+  service_name: opendashboard.nmrhub.org
+  vip: 155.37.246.243
+  cidr: 27                      # netmask prefix of the VIP's subnet
+  interface: ens160
+  vrrp_router_id: 51
+install:
+  opensearch: source/opensearch-3.7.0-linux-x64.deb
+  dashboard: source/opensearch-dashboards-3.7.0-linux-x64.deb
+freeipa:
+  - freeipa1.nmrhub.org
+  - freeipa2.nmrhub.org
+  - freeipa3.nmrhub.org
+...

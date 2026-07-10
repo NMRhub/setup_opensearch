@@ -9,10 +9,12 @@
 # ///
 """Set up an OpenSearch cluster with OpenSearch Dashboards from config.yaml.
 
-Reads the cluster topology from a YAML config (see config.yaml) and the LDAP
-authentication backend from an LDAP snippet (see ldap_snippet.yaml). On startup
-it prompts for the ``svc-opensearch`` bind-DN password and validates it against
-the FreeIPA LDAPS servers before touching any host.
+Reads the cluster topology and FreeIPA servers from a YAML config (see
+config.yaml) and the LDAP authentication backend from an LDAP snippet (see
+ldap_snippet.yaml). On startup it downloads the FreeIPA CA certificate
+(https://<ipa-server>/ipa/config/ca.crt), then prompts for the
+``svc-opensearch`` bind-DN password and validates it against the FreeIPA
+LDAPS servers before touching any host.
 
 The script then, over SSH:
 
@@ -48,6 +50,9 @@ OS_SECURITY_DIR = "/etc/opensearch/opensearch-security"
 DASH_CONF_DIR = "/etc/opensearch-dashboards"
 HTTP_PORT = 9200
 TRANSPORT_PORT = 9300
+# Docroot nginx serves ACME HTTP-01 challenges from; certbot writes into
+# <LE_WEBROOT>/.well-known/acme-challenge/ during a webroot renewal.
+LE_WEBROOT = "/var/www/letsencrypt"
 
 
 # --------------------------------------------------------------------------- #
@@ -72,8 +77,16 @@ def load_config(config_path: Path, ldap_path: Path) -> dict:
         deb = Path(cfg["install"][key])
         if not deb.exists():
             sys.exit(f"config {config_path}: install.{key} package not found: {deb}")
+    if not (cfg.get("ipa") or {}).get("servers"):
+        sys.exit(f"config {config_path}: missing required key 'ipa.servers'")
     if "authc" not in ldap_snippet:
         sys.exit(f"ldap snippet {ldap_path}: missing top-level 'authc'")
+
+    # The LDAPS endpoints come from config.yaml (ipa.servers), not the snippet:
+    # one source of truth for the FreeIPA hosts.
+    hosts = [f"{s}:636" for s in cfg["ipa"]["servers"]]
+    for domain in ldap_snippet["authc"].values():
+        domain["authentication_backend"]["config"]["hosts"] = hosts
 
     cfg["ldap"] = ldap_snippet
     return cfg
@@ -88,9 +101,32 @@ def ldap_backend_config(cfg: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Password prompt + LDAP validation
+# FreeIPA CA download + password prompt + LDAP validation
 # --------------------------------------------------------------------------- #
-def prompt_and_validate_password(cfg: dict, ldap_ca: Path | None,
+def fetch_ipa_ca(ipa_servers: list[str], dest: Path) -> Path:
+    """Download the FreeIPA CA certificate to *dest* and return it.
+
+    FreeIPA publishes its CA at https://<server>/ipa/config/ca.crt. Each server
+    is tried in turn. -k (no verification) is a deliberate bootstrap: the IPA
+    web server's own certificate is signed by the very CA being fetched, so it
+    can't be verified against the system store. The fetched CA is then used
+    with CERT_REQUIRED for the LDAPS bind validation, so a bogus download
+    fails loudly right away instead of being silently trusted by the cluster.
+    """
+    for server in ipa_servers:
+        url = f"https://{server}/ipa/config/ca.crt"
+        result = subprocess.run(["curl", "-fsSk", "-o", str(dest), url],
+                                text=True, capture_output=True)
+        if result.returncode == 0 and \
+                "BEGIN CERTIFICATE" in dest.read_text(errors="replace"):
+            log.info("fetched FreeIPA CA from %s -> %s", url, dest)
+            return dest
+        log.warning("could not fetch %s: %s", url, result.stderr.strip())
+    sys.exit("could not download the FreeIPA CA certificate from any "
+             "ipa.servers host")
+
+
+def prompt_and_validate_password(cfg: dict, ldap_ca: Path,
                                  password_file: Path | None = None) -> str:
     """Prompt for (or read from file) the svc-opensearch bind password and validate it.
 
@@ -104,12 +140,7 @@ def prompt_and_validate_password(cfg: dict, ldap_ca: Path | None,
     backend = ldap_backend_config(cfg)
     hosts = backend["hosts"]
 
-    if ldap_ca:
-        tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=str(ldap_ca))
-    else:
-        log.warning("no --ldap-ca given; LDAPS server certificate will NOT be "
-                    "verified during password validation")
-        tls = Tls(validate=ssl.CERT_NONE)
+    tls = Tls(validate=ssl.CERT_REQUIRED, ca_certs_file=str(ldap_ca))
 
     def _try_bind(password: str) -> str | None:
         """Return the password on success, or an error string on failure."""
@@ -503,16 +534,26 @@ def render_dashboards_yml(opensearch_nodes: list[str],
 def render_nginx_conf(server_name: str, cert_path: str, key_path: str) -> str:
     """TLS-terminating reverse proxy in front of the local Dashboards instance.
 
-    Certificates are supplied externally (DNS-challenge script); nginx only
-    reads them. HTTP is redirected to HTTPS. With keepalived, *server_name* is
-    the shared service name so the cert is valid behind the VIP.
+    Certificates come from Let's Encrypt (HTTP-01) or an externally supplied
+    file; nginx only reads them. HTTP is redirected to HTTPS, except the ACME
+    challenge path, which is served from the webroot so certbot can renew
+    without stopping nginx (keeping the keepalived VIP anchored). With
+    keepalived, *server_name* is the shared service name so the cert is valid
+    behind the VIP.
     """
     return f"""\
 server {{
     listen 80;
     listen [::]:80;
     server_name {server_name};
-    return 301 https://$host$request_uri;
+    # Served for Let's Encrypt HTTP-01 renewals (see setup_cluster.py webroot).
+    location ^~ /.well-known/acme-challenge/ {{
+        root {LE_WEBROOT};
+        default_type "text/plain";
+    }}
+    location / {{
+        return 301 https://$host$request_uri;
+    }}
 }}
 
 server {{
@@ -869,6 +910,141 @@ def install_keepalived(runner: Runner, host: str, priority: int,
 
 
 # --------------------------------------------------------------------------- #
+# Let's Encrypt (HTTP-01) certificates for the dashboards nginx front end
+# --------------------------------------------------------------------------- #
+def vip_holder(runner: Runner, dashboards: list[str], vip: str) -> str | None:
+    """Return the dashboard node currently holding *vip*, or None if unassigned."""
+    if runner.dry_run:
+        return None
+    for host in dashboards:
+        r = runner.ssh(host, f"ip -o addr show | grep -qw {shlex.quote(vip)}",
+                       check=False)
+        if r.returncode == 0:
+            return host
+    return None
+
+
+def certbot_issue(runner: Runner, host: str, domains: list[str], email: str,
+                  server_name: str, cert_path: str, key_path: str,
+                  *, staging: bool) -> None:
+    """Obtain or renew a Let's Encrypt cert for *domains* on *host* via HTTP-01.
+
+    Prefers the webroot challenge when nginx is already serving, so nginx (and
+    with it the keepalived VIP, whose health check tracks nginx) stays up during
+    the challenge. Falls back to a standalone server on the first run, before
+    nginx exists. --keep-until-expiring makes re-runs cheap: certbot is a no-op
+    until the certificate is within 30 days of expiry.
+    """
+    log.info("--- certbot %s on %s ---", ",".join(domains), host)
+    runner.ssh(host, "dpkg-query -W certbot >/dev/null 2>&1 || "
+                     "(sudo apt-get update && sudo apt-get install -y certbot)")
+    runner.ssh(host, f"sudo mkdir -p {LE_WEBROOT}")
+    dflags = " ".join(f"-d {shlex.quote(d)}" for d in domains)
+    staging_flag = " --staging" if staging else ""
+    if runner.service_active(host, "nginx"):
+        # nginx is up: ensure its :80 vhost serves the ACME webroot (a first
+        # deployment may still have an older config without it), then use the
+        # webroot challenge so nginx and the VIP do not move mid-challenge.
+        runner.push(host, render_nginx_conf(server_name, cert_path, key_path),
+                    "/etc/nginx/sites-available/opensearch-dashboards.conf")
+        runner.ssh(host, "sudo nginx -t && sudo systemctl reload nginx")
+        method = f"--webroot -w {LE_WEBROOT}"
+    else:
+        method = "--standalone --http-01-port 80"
+    runner.ssh(host,
+               f"sudo certbot certonly {method} --non-interactive --agree-tos "
+               f"--email {shlex.quote(email)} --keep-until-expiring "
+               f"--preferred-challenges http {dflags}{staging_flag}")
+
+
+def read_remote(runner: Runner, host: str, path: str) -> str:
+    """Read a root-owned remote file's contents (empty string under --dry-run)."""
+    if runner.dry_run:
+        return ""
+    return runner.ssh(host, f"sudo cat {shlex.quote(path)}", capture=True).stdout
+
+
+def install_le_deploy_hook(runner: Runner, host: str, lineage: str,
+                           cert_path: str, key_path: str) -> None:
+    """Copy renewed LE certs into the nginx path and reload nginx on renewal.
+
+    certbot's own systemd timer renews unattended; this deploy hook keeps the
+    nginx-read copy (and the live service) in sync without a script re-run. Peer
+    nodes behind the VIP are refreshed on the next setup_cluster.py run.
+    """
+    hook = (f"#!/bin/sh\n"
+            f"# Installed by setup_cluster.py: sync renewed LE cert into nginx.\n"
+            f"cp /etc/letsencrypt/live/{lineage}/fullchain.pem {cert_path}\n"
+            f"cp /etc/letsencrypt/live/{lineage}/privkey.pem {key_path}\n"
+            f"chmod 0644 {cert_path}\n"
+            f"chmod 0600 {key_path}\n"
+            f"systemctl reload nginx 2>/dev/null || true\n")
+    runner.push(host, hook,
+                "/etc/letsencrypt/renewal-hooks/deploy/opensearch-dashboards.sh",
+                mode="0755")
+
+
+def setup_letsencrypt(runner: Runner, dashboards: list[str], ha_enabled: bool,
+                      service_name: str | None, ha: dict, email: str,
+                      cert_template: str, key_template: str,
+                      *, staging: bool) -> None:
+    """Issue LE certs (HTTP-01) and place them where nginx reads them.
+
+    HA: the public name resolves to the keepalived VIP, so LE can only validate
+    against whichever node currently holds it. Issue there and copy the cert to
+    every node. On the very first run no node holds the VIP yet, so it is bound
+    to the primary just for the challenge (keepalived takes ownership later).
+
+    Non-HA: each node gets a cert for its own hostname, issued locally.
+    """
+    log.info("=== obtaining Let's Encrypt certificates (HTTP-01) ===")
+    if ha_enabled:
+        vip, iface = ha["vip"], ha["interface"]
+        cidr = int(ha.get("cidr", 32))
+        cert_path = cert_template.format(host=service_name)
+        key_path = key_template.format(host=service_name)
+        holder = vip_holder(runner, dashboards, vip)
+        temp_vip = holder is None and not runner.dry_run
+        if holder is None:
+            holder = dashboards[0]
+            if temp_vip:
+                log.info("VIP %s not assigned yet; temporarily binding it to %s "
+                         "for the ACME challenge", vip, holder)
+                runner.ssh(holder,
+                           f"sudo ip addr add {vip}/{cidr} dev {shlex.quote(iface)}",
+                           check=False)
+        try:
+            certbot_issue(runner, holder, [service_name], email, service_name,
+                          cert_path, key_path, staging=staging)
+            cert = read_remote(runner, holder,
+                               f"/etc/letsencrypt/live/{service_name}/fullchain.pem")
+            key = read_remote(runner, holder,
+                              f"/etc/letsencrypt/live/{service_name}/privkey.pem")
+        finally:
+            if temp_vip:
+                runner.ssh(holder,
+                           f"sudo ip addr del {vip}/{cidr} dev {shlex.quote(iface)}",
+                           check=False)
+        install_le_deploy_hook(runner, holder, service_name, cert_path, key_path)
+        for host in dashboards:
+            runner.push(host, cert, cert_path, mode="0644")
+            runner.push(host, key, key_path, mode="0600")
+    else:
+        for host in dashboards:
+            cert_path = cert_template.format(host=host)
+            key_path = key_template.format(host=host)
+            certbot_issue(runner, host, [host], email, host,
+                          cert_path, key_path, staging=staging)
+            cert = read_remote(runner, host,
+                               f"/etc/letsencrypt/live/{host}/fullchain.pem")
+            key = read_remote(runner, host,
+                              f"/etc/letsencrypt/live/{host}/privkey.pem")
+            runner.push(host, cert, cert_path, mode="0644")
+            runner.push(host, key, key_path, mode="0600")
+            install_le_deploy_hook(runner, host, host, cert_path, key_path)
+
+
+# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def parse_args() -> argparse.Namespace:
@@ -879,10 +1055,6 @@ def parse_args() -> argparse.Namespace:
                         help="Cluster topology YAML")
     parser.add_argument("--ldap-snippet", type=Path, default=Path("ldap_snippet.yaml"),
                         help="LDAP authc snippet YAML")
-    parser.add_argument("--ldap-ca", type=Path, default=None,
-                        help="CA PEM to verify the FreeIPA LDAPS certificate "
-                             "(e.g. /etc/ipa/ca.crt). If omitted, the server "
-                             "certificate is not verified during validation.")
     parser.add_argument('-p',"--ldap-password-file", type=Path, default=None,
                         metavar="FILE",
                         help="Read the svc-opensearch bind password from FILE "
@@ -943,6 +1115,14 @@ def main():
         if p and not p.exists():
             sys.exit(f"config tls.{label}: file not found: {p}")
 
+    # Optional Let's Encrypt (HTTP-01) issuance for the public dashboards cert.
+    le = tls.get("letsencrypt") or {}
+    le_email = le.get("email")
+    le_staging = bool(le.get("staging", False))
+    if le_email and cert_src:
+        sys.exit("config: tls.letsencrypt and tls.dashboard_cert_src are mutually "
+                 "exclusive (Let's Encrypt already provides the cert)")
+
     # Locally staged Debian packages (installed instead of an apt download).
     opensearch_deb = Path(cfg["install"]["opensearch"])
     dashboard_deb = Path(cfg["install"]["dashboard"])
@@ -967,11 +1147,15 @@ def main():
         sys.exit(f"--dashboards-only requires {args.workdir}/secrets.yaml "
                  "from the run that set up the cluster")
 
-    # 1. Validate the bind password BEFORE touching any host. (Dashboards-only
-    #    runs never render the LDAP security config, so no password is needed.)
+    # 1. Fetch the FreeIPA CA and validate the bind password BEFORE touching
+    #    any host. (Dashboards-only runs never render the LDAP security
+    #    config, so neither is needed.)
     bind_password = None
+    ipa_ca = None
     if not args.dashboards_only:
-        bind_password = prompt_and_validate_password(cfg, args.ldap_ca,
+        args.workdir.mkdir(parents=True, exist_ok=True)
+        ipa_ca = fetch_ipa_ca(cfg["ipa"]["servers"], args.workdir / "ipa-ca.pem")
+        bind_password = prompt_and_validate_password(cfg, ipa_ca,
                                                      args.ldap_password_file)
 
     print(f"\nAbout to configure:")
@@ -982,12 +1166,17 @@ def main():
     print(f"  Dashboards nodes : {', '.join(dashboards)}")
     print(f"  SSH as           : {ssh['account']} (key {key})")
     if not args.dashboards_only:
+        print(f"  FreeIPA servers  : {', '.join(cfg['ipa']['servers'])} "
+              f"(CA fetched -> {ipa_ca})")
         print(f"  LDAP bind DN     : {BIND_DN} (validated)")
     print(f"  Dashboards proxy : nginx TLS at {cert_template}")
     if not args.dashboards_only:
         print(f"  OpenSearch pkg   : {opensearch_deb}")
     print(f"  Dashboards pkg   : {dashboard_deb}")
-    if cert_src:
+    if le_email:
+        env = " (staging)" if le_staging else ""
+        print(f"  Dashboards cert  : Let's Encrypt HTTP-01 as {le_email}{env}")
+    elif cert_src:
         print(f"  Dashboards cert  : uploading {cert_src} (+ key) to each node")
     if ha_enabled:
         print(f"  Dashboards HA    : keepalived VIP {ha['vip']} "
@@ -1023,14 +1212,9 @@ def main():
         # 4. Apply the security configuration (internal users + LDAP) once.
         #    The FreeIPA CA must be on every node: whichever node receives a
         #    request runs the LDAP bind itself.
-        ldap_ca_remote = None
-        if args.ldap_ca:
-            ldap_ca_remote = f"{OS_CONF_DIR}/certs/ipa-ca.pem"
-            for node in nodes:
-                runner.push(node, args.ldap_ca.read_text(), ldap_ca_remote)
-        else:
-            log.warning("no --ldap-ca given; the LDAP auth domain has no "
-                        "trusted CA and LDAPS logins WILL fail at runtime")
+        ldap_ca_remote = f"{OS_CONF_DIR}/certs/ipa-ca.pem"
+        for node in nodes:
+            runner.push(node, ipa_ca.read_text(), ldap_ca_remote)
         security_files = {
             "config.yml": render_security_config(cfg, bind_password,
                                                  ldap_ca_remote),
@@ -1044,6 +1228,11 @@ def main():
     #    Under keepalived they share the service name / cert and join the VIP.
     check_connectivity(runner, dashboards, nodes, HTTP_PORT,
                        "dashboards -> opensearch REST")
+    # Obtain/renew the public TLS cert before nginx needs it. LE certs land at
+    # the same cert_template/key_template paths nginx reads below.
+    if le_email:
+        setup_letsencrypt(runner, dashboards, ha_enabled, service_name, ha,
+                          le_email, cert_template, key_template, staging=le_staging)
     for index, host in enumerate(dashboards):
         server_name = service_name if ha_enabled else host
         cert_path = cert_template.format(host=server_name)
