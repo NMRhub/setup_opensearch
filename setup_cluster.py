@@ -34,6 +34,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import bcrypt
@@ -429,6 +430,10 @@ def render_opensearch_yml(node: str, nodes: list[str], dns: dict) -> str:
         # Who may write the security index / act as a node.
         "plugins.security.nodes_dn": nodes_dn,
         "plugins.security.authcz.admin_dn": [dns["admin"]],
+        # Roles allowed to call the security REST API. Default is empty (no
+        # one), which also makes Dashboards hide its whole "Security" section.
+        "plugins.security.restapi.roles_enabled":
+            ["all_access", "security_rest_api_access"],
         "plugins.security.allow_default_init_securityindex": True,
         "plugins.security.audit.type": "internal_opensearch",
     }
@@ -726,21 +731,26 @@ def install_opensearch_node(runner: Runner, node: str, nodes: list[str],
 
 
 def check_connectivity(runner: Runner, sources: list[str], targets: list[str],
-                       port: int, what: str) -> None:
+                       port: int, what: str, *, wait: int = 180) -> None:
     """Verify every source host can open TCP *port* on every target host.
 
     A host firewall that rejects the port (e.g. an iptables REJECT with
     icmp-host-prohibited, which clients report as "No route to host") leaves
     the cluster unable to bootstrap -- or dashboards unable to reach it --
-    while each host looks healthy in isolation. Fail fast with a
-    firewall-shaped message instead of letting later steps spin on retries.
+    while each host looks healthy in isolation. Fail with a firewall-shaped
+    message instead of letting later steps spin on retries.
+
+    Failed probes are retried until *wait* seconds elapse: nodes restarted
+    with --no-block are often still booting when this check runs (OpenSearch
+    can take a minute-plus to bind the port), which shows up as a transient
+    "Connection refused" rather than a real firewall problem.
     """
     log.info("=== checking %s connectivity (:%d) ===", what, port)
-    failures = []
-    for src in sources:
-        for dst in targets:
-            if dst == src:
-                continue
+    pairs = [(src, dst) for src in sources for dst in targets if src != dst]
+    deadline = time.monotonic() + wait
+    while True:
+        failures = []
+        for src, dst in pairs:
             # Prefer nc; fall back to bash /dev/tcp if nc is not installed.
             # Keep stderr: a probe that fails for a non-network reason (shell
             # quirk, missing tool) must be distinguishable from a blocked port.
@@ -749,12 +759,21 @@ def check_connectivity(runner: Runner, sources: list[str], targets: list[str],
             result = runner.ssh(src, probe, check=False, capture=True)
             if not runner.dry_run and result.returncode != 0:
                 detail = (result.stderr or result.stdout or "").strip()
-                failures.append(f"{src} -> {dst}:{port}"
-                                + (f"  ({detail})" if detail else ""))
+                failures.append(((src, dst),
+                                 f"{src} -> {dst}:{port}"
+                                 + (f"  ({detail})" if detail else "")))
+        if not failures or time.monotonic() >= deadline:
+            break
+        # Retry only the pairs that failed; the rest are proven good.
+        pairs = [pair for pair, _ in failures]
+        log.info("%d probe(s) failed (services may still be starting); "
+                 "retrying for up to %d more seconds ...",
+                 len(failures), int(deadline - time.monotonic()))
+        time.sleep(5)
     if failures:
         sys.exit(
-            f"{what} connectivity check failed:\n  "
-            + "\n  ".join(failures)
+            f"{what} connectivity check failed (after waiting {wait}s):\n  "
+            + "\n  ".join(msg for _, msg in failures)
             + f"\nIf the detail shows a connect timeout/refusal, open TCP "
               f"{port} between these hosts in the host firewall "
               "(iptables/nftables) and re-run."
