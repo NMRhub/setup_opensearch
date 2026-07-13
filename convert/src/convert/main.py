@@ -50,11 +50,38 @@ INTERNAL_INDEX_SETTINGS = {
 # Kibana saved object types OpenSearch Dashboards can import
 SUPPORTED_SAVED_OBJECT_TYPES = {
     'dashboard', 'visualization', 'index-pattern', 'search', 'query',
-    'url', 'config', 'timelion-sheet',
+    'url', 'timelion-sheet',
 }
 SAVED_OBJECT_EXPORT_TYPES = [
     'dashboard', 'visualization', 'lens', 'map', 'canvas-workpad',
     'index-pattern', 'search', 'query', 'url', 'tag',
+]
+# dashboard panel types OpenSearch Dashboards can render
+SUPPORTED_PANEL_TYPES = {'visualization', 'search'}
+# index-pattern attributes that exist only in Kibana 8 data views
+KIBANA8_INDEX_PATTERN_ATTRS = ('name', 'allowHidden', 'allowNoIndex', 'fieldAttrs', 'typeMeta')
+# field_caps type -> OpenSearch Dashboards field type
+OSD_FIELD_TYPES = {
+    'text': 'string', 'keyword': 'string', 'constant_keyword': 'string',
+    'wildcard': 'string', 'match_only_text': 'string', 'flat_object': 'string',
+    'long': 'number', 'integer': 'number', 'short': 'number', 'byte': 'number',
+    'double': 'number', 'float': 'number', 'half_float': 'number',
+    'scaled_float': 'number', 'unsigned_long': 'number', 'token_count': 'number',
+    'rank_feature': 'number',
+    'date': 'date', 'date_nanos': 'date',
+    'boolean': 'boolean', 'ip': 'ip',
+    'geo_point': 'geo_point', 'geo_shape': 'geo_shape',
+    'murmur3': 'murmur3',
+}
+INDEX_PATTERN_META_FIELDS = [
+    {'name': '_id', 'type': 'string', 'esTypes': ['_id'], 'count': 0, 'scripted': False,
+     'searchable': True, 'aggregatable': True, 'readFromDocValues': False},
+    {'name': '_index', 'type': 'string', 'esTypes': ['_index'], 'count': 0, 'scripted': False,
+     'searchable': True, 'aggregatable': True, 'readFromDocValues': False},
+    {'name': '_score', 'type': 'number', 'count': 0, 'scripted': False,
+     'searchable': False, 'aggregatable': False, 'readFromDocValues': False},
+    {'name': '_source', 'type': '_source', 'esTypes': ['_source'], 'count': 0, 'scripted': False,
+     'searchable': False, 'aggregatable': False, 'readFromDocValues': False},
 ]
 
 
@@ -248,6 +275,112 @@ def convert_indexes(source, destination, unsupported, args):
             print(f'{name}: index created (data copy skipped)')
 
 
+def build_index_pattern_fields(destination, title, unsupported):
+    """Build the OpenSearch Dashboards field list for an index pattern.
+
+    Kibana 8 data views export with `"fields": "[]"` because Kibana computes
+    fields at runtime; OpenSearch Dashboards needs the field cache populated or
+    visualizations cannot resolve their fields. _field_caps on the destination
+    gives type/searchable/aggregatable per field, exactly what the cache needs.
+    """
+    try:
+        caps = destination.get(f'/{title}/_field_caps', params={'fields': '*'})
+    except requests.HTTPError as e:
+        unsupported.add('Index patterns',
+                        f'`{title}`: no matching index on destination, field list left '
+                        f'empty — refresh the index pattern after creating the index ({e})')
+        return []
+    fields = [dict(f) for f in INDEX_PATTERN_META_FIELDS]
+    for name in sorted(caps.get('fields', {})):
+        if name.startswith('_'):
+            continue
+        types = caps['fields'][name]
+        es_types = [t for t in types if t not in ('object', 'nested')]
+        if not es_types:
+            continue
+        spec = types[es_types[0]]
+        osd_type = ('conflict' if len(es_types) > 1
+                    else OSD_FIELD_TYPES.get(es_types[0], 'unknown'))
+        fields.append({'name': name, 'type': osd_type, 'esTypes': es_types,
+                       'count': 0, 'scripted': False,
+                       'searchable': spec.get('searchable', True),
+                       'aggregatable': spec.get('aggregatable', False),
+                       'readFromDocValues': (spec.get('aggregatable', False)
+                                             and es_types[0] != 'text')})
+    if not caps.get('fields'):
+        unsupported.add('Index patterns',
+                        f'`{title}`: matches no fields on destination — refresh the '
+                        'index pattern after loading data')
+    return fields
+
+
+def convert_index_pattern(obj, destination, unsupported):
+    attrs = obj['attributes']
+    title = attrs.get('title', obj.get('id'))
+    runtime = attrs.pop('runtimeFieldMap', None)
+    if runtime and runtime != '{}':
+        unsupported.add('Index patterns',
+                        f'`{title}`: runtime fields dropped, OpenSearch Dashboards has '
+                        'no runtime fields (recreate as scripted fields or index them)')
+    for key in KIBANA8_INDEX_PATTERN_ATTRS:
+        attrs.pop(key, None)
+    attrs['fields'] = json.dumps(build_index_pattern_fields(destination, title, unsupported))
+
+
+def convert_dashboard(obj, unsupported):
+    attrs = obj['attributes']
+    title = attrs.get('title', obj.get('id'))
+    if attrs.pop('controlGroupInput', None):
+        unsupported.add('Dashboards',
+                        f'`{title}`: dashboard controls dropped, no OpenSearch '
+                        'Dashboards equivalent')
+    references = {r.get('name', ''): r for r in obj.get('references', [])}
+    panels = json.loads(attrs.get('panelsJSON', '[]'))
+    kept_panels = []
+    for panel in panels:
+        ref = (references.get(f"{panel.get('panelIndex')}:{panel.get('panelRefName')}")
+               or references.get(panel.get('panelRefName', '')))
+        panel_type = panel.get('type') or (ref or {}).get('type') or 'visualization'
+        if panel_type not in SUPPORTED_PANEL_TYPES:
+            unsupported.add('Dashboards',
+                            f'`{title}`: `{panel_type}` panel dropped, not supported by '
+                            'OpenSearch Dashboards')
+            continue
+        panel.get('embeddableConfig', {}).pop('enhancements', None)
+        kept_panels.append(panel)
+    attrs['panelsJSON'] = json.dumps(kept_panels)
+
+
+def convert_saved_object(obj, destination, unsupported):
+    """Convert one Kibana 8 saved object; return the converted object or None."""
+    otype = obj.get('type')
+    attrs = obj.get('attributes', {})
+    title = attrs.get('title') or attrs.get('name') or obj.get('id', '?')
+    if otype == 'url' and 'locatorJSON' in attrs:
+        unsupported.add('Saved objects',
+                        f"`url` `{obj.get('id')}`: Kibana locator-based short URL, "
+                        'not supported (dropped)')
+        return None
+    if otype == 'config':
+        unsupported.add('Saved objects',
+                        'advanced settings (`config`) are version-specific: reconfigure '
+                        'manually in OpenSearch Dashboards')
+        return None
+    if otype not in SUPPORTED_SAVED_OBJECT_TYPES:
+        unsupported.add('Saved objects',
+                        f'`{otype}` `{title}`: not supported by OpenSearch Dashboards '
+                        '(recreate manually)')
+        return None
+    slim = {'id': obj.get('id'), 'type': otype, 'attributes': attrs,
+            'references': [r for r in obj.get('references', [])
+                           if r.get('type') in SUPPORTED_SAVED_OBJECT_TYPES]}
+    if otype == 'index-pattern':
+        convert_index_pattern(slim, destination, unsupported)
+    elif otype == 'dashboard':
+        convert_dashboard(slim, unsupported)
+    return slim
+
+
 def report_dashboard_indices(destination):
     """List every saved-objects index on the OpenSearch backend and how many
     dashboard-related objects each holds.
@@ -304,38 +437,71 @@ def verify_dashboards(osd, kept, errors, headers, unsupported):
     return verified, missing
 
 
+def drop_existing_dashboards(osd, headers):
+    """Delete every existing saved object of a type we're about to import.
+
+    Ensures a clean slate so re-running the conversion doesn't leave stale
+    objects (e.g. renamed/deleted dashboards) alongside the freshly imported
+    ones, and avoids merge surprises from `overwrite=true` on partial matches.
+    """
+    deleted = 0
+    for otype in SUPPORTED_SAVED_OBJECT_TYPES:
+        page = 1
+        while True:
+            result = osd.get('/api/saved_objects/_find',
+                             params={'type': otype, 'per_page': 100, 'page': page},
+                             headers=headers)
+            objects = result.get('saved_objects', [])
+            if not objects:
+                break
+            for obj in objects:
+                osd.request('DELETE', f"/api/saved_objects/{obj['type']}/{obj['id']}",
+                           headers=headers)
+                deleted += 1
+                convert_logger.info('dropped %s %s', obj['type'], obj['id'])
+            if len(objects) < result.get('per_page', 100):
+                break
+            page += 1
+    print(f'dashboards: dropped {deleted} existing saved objects')
+    return deleted
+
+
 def convert_dashboards(kibana, osd, destination, unsupported, args):
-    export = kibana.post('/api/saved_objects/_export',
-                         headers={'kbn-xsrf': 'true', 'Content-Type': 'application/json'},
-                         json={'type': SAVED_OBJECT_EXPORT_TYPES,
-                               'excludeExportDetails': True})
+    if args.export_file:
+        text = Path(args.export_file).read_text()
+        convert_logger.info('read %s', args.export_file)
+    else:
+        text = kibana.post('/api/saved_objects/_export',
+                           headers={'kbn-xsrf': 'true', 'Content-Type': 'application/json'},
+                           json={'type': SAVED_OBJECT_EXPORT_TYPES,
+                                 'excludeExportDetails': True}).text
     kept = []
-    for line in export.text.splitlines():
+    total = 0
+    for line in text.splitlines():
         if not line.strip():
             continue
         obj = json.loads(line)
-        title = obj.get('attributes', {}).get('title', obj.get('id', '?'))
-        if obj.get('type') not in SUPPORTED_SAVED_OBJECT_TYPES:
-            unsupported.add('Dashboards',
-                            f"`{obj.get('type')}` saved object `{title}`: not supported by "
-                            'OpenSearch Dashboards (recreate manually)')
+        if 'exportedCount' in obj:  # export-details summary line from UI exports
             continue
-        for key in ('migrationVersion', 'coreMigrationVersion', 'typeMigrationVersion',
-                    'managed', 'created_at', 'updated_at'):
-            obj.pop(key, None)
-        kept.append(json.dumps(obj))
-    convert_logger.info('exported %d saved objects, importing %d',
-                        len(export.text.splitlines()), len(kept))
+        total += 1
+        converted = convert_saved_object(obj, destination, unsupported)
+        if converted:
+            kept.append(json.dumps(converted))
+    Path(args.converted).write_text('\n'.join(kept) + '\n')
+    print(f'dashboards: converted {total} saved objects, '
+          f'wrote {len(kept)} importable objects to {args.converted}')
     if args.dry_run or not kept:
-        print(f'dashboards: {len(kept)} saved objects converted'
-              + (' (dry run, not imported)' if args.dry_run else ''))
+        if args.dry_run:
+            print('dashboards: dry run, not imported')
         return
     headers = {'osd-xsrf': 'true'}
     if args.tenant:
         headers['securitytenant'] = args.tenant
+    if args.drop_existing:
+        drop_existing_dashboards(osd, headers)
     result = osd.post('/api/saved_objects/_import', params={'overwrite': 'true'},
                       headers=headers,
-                      files={'file': ('export.ndjson', '\n'.join(kept) + '\n',
+                      files={'file': (args.converted, '\n'.join(kept) + '\n',
                                       'application/x-ndjson')}).json()
     errors = result.get('errors', [])
     for error in errors:
@@ -361,6 +527,14 @@ def main():
     parser.add_argument('--skip-data', action='store_true',
                         help='create indexes but do not copy documents')
     parser.add_argument('--skip-dashboards', action='store_true', help='do not convert dashboards')
+    parser.add_argument('--export-file', default='export.ndjson',
+                        help="Kibana saved-object NDJSON export to convert; "
+                             "use '' to export live from the source dashboards")
+    parser.add_argument('--converted', default='osd_import.ndjson',
+                        help='converted saved objects are written here before import')
+    parser.add_argument('--drop-existing', action='store_true',
+                        help='delete all existing dashboard saved objects on the '
+                             'destination before importing the converted ones')
     parser.add_argument('--tenant', default='',
                         help='OpenSearch Dashboards tenant to import into '
                              '(leave empty when multitenancy is disabled)')
@@ -392,12 +566,16 @@ def main():
                                   destination_cfg['account'], destination_password, verify)
     convert_indexes(source, destination, unsupported, args)
     if not args.skip_dashboards:
-        kibana = Cluster(source_cfg['dashboards'], DASHBOARD_PORT,
-                         source_cfg['account'], source_password, verify,
-                         ping='/api/status')
-        osd = Cluster(destination_cfg['dashboards'], DASHBOARD_PORT,
-                      destination_cfg['account'], destination_password, verify,
-                      ping='/api/status')
+        kibana = None
+        if not args.export_file:
+            kibana = Cluster(source_cfg['dashboards'], DASHBOARD_PORT,
+                             source_cfg['account'], source_password, verify,
+                             ping='/api/status')
+        osd = None
+        if not args.dry_run:
+            osd = Cluster(destination_cfg['dashboards'], DASHBOARD_PORT,
+                          destination_cfg['account'], destination_password, verify,
+                          ping='/api/status')
         convert_dashboards(kibana, osd, destination, unsupported, args)
 
     unsupported.write(args.unsupported, source_cfg, destination_cfg)

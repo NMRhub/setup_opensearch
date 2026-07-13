@@ -1,0 +1,23 @@
+---
+source:
+  account: gweatherby 
+  product: elasticsearch
+  version: 8.19.13
+  servers:
+    - elastic1.nmrhub.org
+    - elastic2.nmrhub.org
+    - elastic3.nmrhub.org
+  dashboards:
+    - kibana1.nmrhub.org
+destination:
+  account: admin 
+  product: opensearch
+  version: 3.7.0 
+  servers:
+    - opensearch1.nmrhub.org
+    - opensearch2.nmrhub.org
+    - opensearch3.nmrhub.org
+  dashboards:
+    - opendashboard1.nmrhub.org
+    - opendashboard2.nmrhub.org
+...
